@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.21)
 
+# Same setting (before project()) as other released CommonLib plugins that build with vcpkg triplet x64-windows-static.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>" CACHE STRING "")
+
 project(ODragonSeedNative VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
