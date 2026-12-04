@@ -7,8 +7,9 @@
 //   DBOEHusbandState  (ODragonSeed.esp 0x8A4): 0 = alive, location unknown, 1 = alive, location known, 2 = dead
 //   DBOEHusbandLocIdx (ODragonSeed.esp 0x815): 1-based number of the answer line (position in DBOELocIndex.json)
 //
-// Spouse pairs are read straight from the loaded RELA (relationship) records. DBOESpouses.json / DBOESpousesManual.json
-// are only used as a fallback / manual override.
+// Spouse pairs are read straight from the loaded RELA (relationship) records and the husband's reference is searched
+// in the game's own form table, so no generated JSON about spouses or references is used.
+// The only data file still needed is DBOELocIndex.json: the answer lines in ODragonSeed.esp are numbered by its order.
 
 #include "RE/Skyrim.h"
 #include "SKSE/SKSE.h"
@@ -18,6 +19,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <format>
 #include <cstdlib>
 #include <fstream>
 #include <string>
@@ -43,12 +45,6 @@ namespace
 	constexpr RE::FormID kStateLocal = 0x8A4;  // DBOEHusbandState
 	constexpr RE::FormID kIdxLocal = 0x815;    // DBOEHusbandLocIdx
 
-	struct RefEntry
-	{
-		RE::FormID  local;
-		std::string plugin;
-	};
-
 	struct Result
 	{
 		int           state{ 0 };
@@ -57,9 +53,9 @@ namespace
 	};
 
 	std::unordered_map<RE::FormID, RE::FormID>              g_spouse;  // NPC_ base -> spouse NPC_ base
-	std::unordered_map<RE::FormID, std::vector<RefEntry>>   g_refs;    // NPC_ base -> placed references
 	std::unordered_map<RE::FormID, std::uint32_t>           g_locIdx;  // BGSLocation -> answer line number
 	int                                                     g_noRecordState = 2;  // ring but no spouse record: 2 = widow (original behaviour), 0 = "far away"
+	bool                                                    g_spouseOk = false;   // Spouse association type identified
 	bool                                                    g_ready = false;
 
 	void SetupLog()
@@ -134,38 +130,46 @@ namespace
 		}
 	}
 
-	// Spouse pairs from the loaded RELA records. The "Spouse" association type is found by looking at the relationship
-	// between Alvor and Sigrid (Skyrim.esm 0x13475 / 0x13476), who are married in the base game.
+	// Spouse pairs from the loaded RELA records. The "Spouse" association type is found from the relationship between two
+	// couples of the base game: Alvor/Sigrid (Skyrim.esm 0x13475/0x13476) and Nazeem/Ahlam (0x13BBF/0x13BBE).
 	void LoadSpousesFromGame()
 	{
 		auto* dh = RE::TESDataHandler::GetSingleton();
 		if (!dh) {
 			return;
 		}
-		auto* alvorForm = Lookup(0x13475, "Skyrim.esm");
-		auto* sigridForm = Lookup(0x13476, "Skyrim.esm");
-		auto* alvor = alvorForm ? alvorForm->As<RE::TESNPC>() : nullptr;
-		auto* sigrid = sigridForm ? sigridForm->As<RE::TESNPC>() : nullptr;
+		auto asNpc = [](RE::FormID a_local) -> RE::TESNPC* {
+			auto* f = Lookup(a_local, "Skyrim.esm");
+			return f ? f->As<RE::TESNPC>() : nullptr;
+		};
+		RE::TESNPC* couples[2][2] = { { asNpc(0x13475), asNpc(0x13476) }, { asNpc(0x13BBF), asNpc(0x13BBE) } };
 
 		auto& rels = dh->GetFormArray<RE::BGSRelationship>();
 		logger::info("RELA records loaded: {}", rels.size());
 
 		RE::BGSAssociationType* spouseType = nullptr;
-		if (alvor && sigrid) {
+		for (auto& c : couples) {
+			if (!c[0] || !c[1]) {
+				continue;
+			}
 			for (auto* r : rels) {
 				if (!r || !r->npc1 || !r->npc2) {
 					continue;
 				}
-				if ((r->npc1 == alvor && r->npc2 == sigrid) || (r->npc1 == sigrid && r->npc2 == alvor)) {
+				if ((r->npc1 == c[0] && r->npc2 == c[1]) || (r->npc1 == c[1] && r->npc2 == c[0])) {
 					spouseType = r->assocType;
 					break;
 				}
 			}
+			if (spouseType) {
+				break;
+			}
 		}
 		if (!spouseType) {
-			logger::warn("could not identify the Spouse association type (Alvor/Sigrid not found); using JSON pairs only");
+			logger::error("could not identify the Spouse association type; every wife will answer 'far away'");
 			return;
 		}
+		g_spouseOk = true;
 
 		std::size_t count = 0;
 		for (auto* r : rels) {
@@ -181,63 +185,33 @@ namespace
 		logger::info("spouse relationships read from the game: {}", count);
 	}
 
-	// Pair files: [ {"a":"0x00013475","ap":"Skyrim.esm","b":"0x00013476","bp":"Skyrim.esm"}, ... ]
-	void LoadPairsJson(const std::string& a_name, bool a_override)
+	// All loaded references whose base is the given NPC_ (searched in the game's form table).
+	std::vector<RE::Actor*> FindRefs(RE::FormID a_baseID)
 	{
-		const auto j = LoadJson(a_name);
-		if (!j.is_array()) {
-			return;
-		}
-		std::size_t count = 0;
-		for (const auto& e : j) {
-			try {
-				RE::FormID la = 0, lb = 0;
-				if (!ParseHex(e.at("a"), la) || !ParseHex(e.at("b"), lb)) {
-					continue;
-				}
-				auto* fa = Lookup(la, e.value("ap", ""s));
-				auto* fb = Lookup(lb, e.value("bp", ""s));
-				if (!fa || !fb) {
-					continue;
-				}
-				if (a_override) {
-					g_spouse[fa->formID] = fb->formID;
-					g_spouse[fb->formID] = fa->formID;
-				} else {
-					g_spouse.emplace(fa->formID, fb->formID);
-					g_spouse.emplace(fb->formID, fa->formID);
-				}
-				++count;
-			} catch (...) {
+		std::vector<RE::Actor*> actors;
+		{
+			const auto& [map, lock] = RE::TESForm::GetAllForms();
+			if (!map) {
+				return actors;
 			}
-		}
-		logger::info("{}: {} pairs", a_name, count);
-	}
+			[[maybe_unused]] const RE::BSReadWriteLock l{ lock };
+			for (auto& [id, form] : *map) {
+				if (form && form->GetFormType() == RE::FormType::ActorCharacter) {
+					if (auto* actor = form->As<RE::Actor>()) {
+						actors.push_back(actor);
+					}
+				}
+			}
+		}  // lock released before touching the actors
 
-	// Placed references: [ {"b":"0x00003A16","bp":"BSHeartland.esm","r":"0x00003A46","rp":"BSHeartland.esm"}, ... ]
-	void LoadRefsJson(const std::string& a_name)
-	{
-		const auto j = LoadJson(a_name);
-		if (!j.is_array()) {
-			return;
-		}
-		std::size_t count = 0;
-		for (const auto& e : j) {
-			try {
-				RE::FormID lb = 0, lr = 0;
-				if (!ParseHex(e.at("b"), lb) || !ParseHex(e.at("r"), lr)) {
-					continue;
-				}
-				auto* base = Lookup(lb, e.value("bp", ""s));
-				if (!base) {
-					continue;
-				}
-				g_refs[base->formID].push_back({ lr, e.value("rp", ""s) });
-				++count;
-			} catch (...) {
+		std::vector<RE::Actor*> out;
+		for (auto* actor : actors) {
+			auto* base = actor->GetActorBase();
+			if (base && base->formID == a_baseID) {
+				out.push_back(actor);
 			}
 		}
-		logger::info("{}: {} references", a_name, count);
+		return out;
 	}
 
 	// Location list: [ {"l":14988,"lp":"BSHeartland.esm"}, ... ]  (position + 1 = answer line number)
@@ -264,40 +238,69 @@ namespace
 		logger::info("DBOELocIndex.json: {} of {} locations resolved", g_locIdx.size(), j.size());
 	}
 
+	// Location the husband's current AI package points at. Only the "near reference" package location type is used
+	// (resolved through the reference's own current location); other types (cell, editor location, alias ...) are ignored.
+	RE::BGSLocation* LocationFromPackage(RE::Actor* a_actor, std::string& a_info)
+	{
+		auto* package = a_actor->GetCurrentPackage();
+		if (!package) {
+			a_info = "none";
+			return nullptr;
+		}
+		a_info = std::format("{:08X}", package->formID);
+		auto* packLoc = package->packLoc;
+		if (!packLoc) {
+			a_info += "/noloc";
+			return nullptr;
+		}
+		const auto type = packLoc->locType.underlying();
+		a_info += std::format("/type{}", type);
+		if (packLoc->locType.get() == RE::PackageLocation::Type::kNearReference) {
+			auto ref = packLoc->data.refHandle.get();
+			if (ref) {
+				return ref->GetCurrentLocation();
+			}
+		}
+		return nullptr;
+	}
+
+	// First location of a_loc's parent chain that is in DBOELocIndex.json. Returns the line number (0 = none).
+	std::uint32_t FindIndex(RE::BGSLocation* a_loc, int& a_depth)
+	{
+		a_depth = 0;
+		for (auto* l = a_loc; l && a_depth < 16; l = l->parentLoc, ++a_depth) {
+			const auto f = g_locIdx.find(l->formID);
+			if (f != g_locIdx.end()) {
+				return f->second;
+			}
+		}
+		return 0;
+	}
+
 	Result Evaluate(RE::TESNPC* a_wife)
 	{
 		Result res;
 		const auto it = g_spouse.find(a_wife->formID);
 		if (it == g_spouse.end()) {
-			res.state = g_noRecordState;
-			res.why = "no spouse record";
+			res.state = g_spouseOk ? g_noRecordState : 0;
+			res.why = g_spouseOk ? "no spouse record" : "spouse data unavailable";
 			return res;
 		}
 
 		const auto  husbandID = it->second;
 		RE::Actor*  living = nullptr;
 		bool        anyDead = false;
-		std::size_t resolved = 0;
-
-		const auto rit = g_refs.find(husbandID);
-		if (rit != g_refs.end()) {
-			for (const auto& e : rit->second) {
-				auto* form = Lookup(e.local, e.plugin);
-				auto* actor = form ? form->As<RE::Actor>() : nullptr;
-				if (!actor) {
-					continue;
-				}
-				++resolved;
-				if (actor->IsDead()) {
-					anyDead = true;
-					continue;
-				}
-				if (actor->IsDisabled()) {
-					continue;
-				}
-				if (!living) {
-					living = actor;
-				}
+		const auto  refs = FindRefs(husbandID);
+		for (auto* actor : refs) {
+			if (actor->IsDead()) {
+				anyDead = true;
+				continue;
+			}
+			if (actor->IsDisabled()) {
+				continue;
+			}
+			if (!living) {
+				living = actor;
 			}
 		}
 
@@ -307,24 +310,41 @@ namespace
 				res.why = "husband reference is dead";
 			} else {
 				res.state = 0;
-				res.why = resolved ? "husband reference disabled" : "husband reference not resolved";
+				res.why = refs.empty() ? "husband reference not found" : "husband reference disabled";
 			}
 			return res;
 		}
 
 		res.state = 0;
 		res.why = "alive, location not listed";
-		auto* loc = living->GetCurrentLocation();
-		int   guard = 0;
-		for (auto* l = loc; l && guard < 16; l = l->parentLoc, ++guard) {
-			const auto f = g_locIdx.find(l->formID);
-			if (f != g_locIdx.end()) {
-				res.state = 1;
-				res.idx = f->second;
-				res.why = guard == 0 ? "alive, location found" : "alive, parent location found";
-				break;
-			}
+
+		// Source order: a loaded husband -> his real current location first; a husband who is not loaded -> the location
+		// his current AI package points at first. The other one is the fallback. Both are written to the log.
+		const bool       loaded = living->Is3DLoaded();
+		auto*            current = living->GetCurrentLocation();
+		std::string      pkgInfo;
+		auto*            pkg = LocationFromPackage(living, pkgInfo);
+		RE::BGSLocation* first = loaded ? current : (pkg ? pkg : current);
+		RE::BGSLocation* second = (first == current) ? pkg : current;
+		const char*      firstName = (first == current) ? "current" : "package";
+
+		int           depth = 0;
+		std::uint32_t idx = FindIndex(first, depth);
+		const char*   used = firstName;
+		if (!idx && second) {
+			idx = FindIndex(second, depth);
+			used = (first == current) ? "package" : "current";
 		}
+		if (idx) {
+			res.state = 1;
+			res.idx = idx;
+			res.why = std::format("alive, location found via {}{}", used, depth ? " (parent)" : "");
+		}
+		res.why += std::format(" [loaded={} current={:08X} '{}' package={} loc={:08X} '{}']",
+			loaded ? 1 : 0,
+			current ? current->formID : 0u, current ? current->GetName() : "",
+			pkgInfo,
+			pkg ? pkg->formID : 0u, pkg ? pkg->GetName() : "");
 		return res;
 	}
 
@@ -395,12 +415,8 @@ namespace
 	{
 		LoadIni();
 		LoadSpousesFromGame();
-		LoadPairsJson("DBOESpouses.json", false);       // fills gaps only
-		LoadPairsJson("DBOESpousesManual.json", true);  // manual overrides
-		LoadRefsJson("DBOESpouseRefs.json");
-		LoadRefsJson("DBOEDeadRefs.json");
 		LoadLocIndex();
-		logger::info("spouse map: {} NPCs, reference map: {} NPCs, locations: {}", g_spouse.size(), g_refs.size(), g_locIdx.size());
+		logger::info("spouse map: {} NPCs, locations: {}", g_spouse.size(), g_locIdx.size());
 
 		if (auto* ui = RE::UI::GetSingleton()) {
 			ui->AddEventSink<RE::MenuOpenCloseEvent>(DialogueSink::GetSingleton());
