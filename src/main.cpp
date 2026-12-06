@@ -24,6 +24,7 @@
 #include <fstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace std::literals;
@@ -56,7 +57,19 @@ namespace
 	std::unordered_map<RE::FormID, std::uint32_t>           g_locIdx;  // BGSLocation -> answer line number
 	int                                                     g_noRecordState = 2;  // ring but no spouse record: 2 = widow (original behaviour), 0 = "far away"
 	bool                                                    g_spouseOk = false;   // Spouse association type identified
-	bool                                                    g_ready = false;
+	bool g_ready = false;
+	bool g_logOn = true;  // Log=1/0 in the ini; the MCM toggle calls SetLogEnabled
+
+	// One row of the MCM couple list: the wife (female NPC with a spouse record) and her husband.
+	struct Couple
+	{
+		RE::FormID  wife{ 0 };
+		RE::FormID  husband{ 0 };
+		std::string wifeName;
+		std::string husbandName;
+	};
+	std::vector<Couple>            g_couples;
+	std::unordered_set<RE::FormID> g_wives;  // NPC_ base IDs of all wives in g_couples
 
 	void SetupLog()
 	{
@@ -70,6 +83,11 @@ namespace
 		spdlog::set_default_logger(std::move(log));
 		spdlog::set_level(spdlog::level::info);
 		spdlog::flush_on(spdlog::level::info);
+	}
+
+	void ApplyLogLevel()
+	{
+		spdlog::set_level(g_logOn ? spdlog::level::info : spdlog::level::off);
 	}
 
 	RE::TESForm* Lookup(RE::FormID a_local, const std::string& a_plugin)
@@ -125,8 +143,10 @@ namespace
 			auto val = line.substr(pos + 1);
 			key.erase(std::remove_if(key.begin(), key.end(), [](unsigned char c) { return std::isspace(c) != 0; }), key.end());
 			if (key == "NoRecordState") {
-				g_noRecordState = std::atoi(val.c_str());
-			}
+					g_noRecordState = std::atoi(val.c_str());
+				} else if (key == "Log") {
+					g_logOn = std::atoi(val.c_str()) != 0;
+				}
 		}
 	}
 
@@ -183,6 +203,37 @@ namespace
 			++count;
 		}
 		logger::info("spouse relationships read from the game: {}", count);
+	}
+
+	// Couple list for the MCM: every NPC_ that has a spouse record and is female is a "wife"; her spouse is the "husband".
+	// Same one-spouse-per-NPC rule as g_spouse (first record wins), so the list matches what the dialogue uses.
+	void BuildCouples()
+	{
+		g_couples.clear();
+		g_wives.clear();
+		for (const auto& [a, b] : g_spouse) {
+			auto* wife = RE::TESForm::LookupByID<RE::TESNPC>(a);
+			auto* husband = RE::TESForm::LookupByID<RE::TESNPC>(b);
+			if (!wife || !husband || wife->GetSex() != RE::SEX::kFemale) {
+				continue;
+			}
+			const char* wn = wife->GetName();
+			if (!wn || !*wn) {
+				continue;
+			}
+			const char* hn = husband->GetName();
+			Couple c;
+			c.wife = a;
+			c.husband = b;
+			c.wifeName = wn;
+			c.husbandName = (hn && *hn) ? hn : "-";
+			g_couples.push_back(std::move(c));
+			g_wives.insert(a);
+		}
+		std::sort(g_couples.begin(), g_couples.end(), [](const Couple& l, const Couple& r) {
+			return l.wifeName != r.wifeName ? l.wifeName < r.wifeName : l.wife < r.wife;
+		});
+		logger::info("couple list for the MCM: {} wives", g_couples.size());
 	}
 
 	// All loaded references whose base is the given NPC_ (searched in the game's form table).
@@ -405,9 +456,67 @@ namespace
 		Refresh(a_actor, "papyrus");
 	}
 
+	// ---- Papyrus: couple list for the MCM and scene counting (indexes are 0-based) ----
+	std::int32_t PapyrusGetCoupleCount(RE::StaticFunctionTag*)
+	{
+		return static_cast<std::int32_t>(g_couples.size());
+	}
+
+	RE::BSFixedString PapyrusGetWifeName(RE::StaticFunctionTag*, std::int32_t a_index)
+	{
+		if (a_index < 0 || static_cast<std::size_t>(a_index) >= g_couples.size()) {
+			return RE::BSFixedString("");
+		}
+		return RE::BSFixedString(g_couples[static_cast<std::size_t>(a_index)].wifeName.c_str());
+	}
+
+	RE::BSFixedString PapyrusGetHusbandName(RE::StaticFunctionTag*, std::int32_t a_index)
+	{
+		if (a_index < 0 || static_cast<std::size_t>(a_index) >= g_couples.size()) {
+			return RE::BSFixedString("");
+		}
+		return RE::BSFixedString(g_couples[static_cast<std::size_t>(a_index)].husbandName.c_str());
+	}
+
+	// Key of a wife's scene counter: "k" + base FormID in hex. The list and the actor give the same text.
+	RE::BSFixedString PapyrusGetWifeKey(RE::StaticFunctionTag*, std::int32_t a_index)
+	{
+		if (a_index < 0 || static_cast<std::size_t>(a_index) >= g_couples.size()) {
+			return RE::BSFixedString("");
+		}
+		const auto key = std::format("k{:08X}", g_couples[static_cast<std::size_t>(a_index)].wife);
+		return RE::BSFixedString(key.c_str());
+	}
+
+	// "" when the actor is not a wife of the couple list.
+	RE::BSFixedString PapyrusWifeKey(RE::StaticFunctionTag*, RE::Actor* a_actor)
+	{
+		if (!a_actor) {
+			return RE::BSFixedString("");
+		}
+		auto* base = a_actor->GetActorBase();
+		if (!base || g_wives.find(base->formID) == g_wives.end()) {
+			return RE::BSFixedString("");
+		}
+		const auto key = std::format("k{:08X}", base->formID);
+		return RE::BSFixedString(key.c_str());
+	}
+
+	void PapyrusSetLogEnabled(RE::StaticFunctionTag*, bool a_enabled)
+	{
+		g_logOn = a_enabled;
+		ApplyLogLevel();
+	}
+
 	bool RegisterPapyrus(RE::BSScript::IVirtualMachine* a_vm)
 	{
 		a_vm->RegisterFunction("Refresh", "ODragonSeedNative", PapyrusRefresh);
+		a_vm->RegisterFunction("GetCoupleCount", "ODragonSeedNative", PapyrusGetCoupleCount);
+		a_vm->RegisterFunction("GetWifeName", "ODragonSeedNative", PapyrusGetWifeName);
+		a_vm->RegisterFunction("GetHusbandName", "ODragonSeedNative", PapyrusGetHusbandName);
+		a_vm->RegisterFunction("GetWifeKey", "ODragonSeedNative", PapyrusGetWifeKey);
+		a_vm->RegisterFunction("WifeKey", "ODragonSeedNative", PapyrusWifeKey);
+		a_vm->RegisterFunction("SetLogEnabled", "ODragonSeedNative", PapyrusSetLogEnabled);
 		return true;
 	}
 
@@ -416,6 +525,7 @@ namespace
 		LoadIni();
 		LoadSpousesFromGame();
 		LoadLocIndex();
+		BuildCouples();
 		logger::info("spouse map: {} NPCs, locations: {}", g_spouse.size(), g_locIdx.size());
 
 		if (auto* ui = RE::UI::GetSingleton()) {
@@ -423,6 +533,7 @@ namespace
 		}
 		g_ready = true;
 		logger::info("ready");
+		ApplyLogLevel();  // Log=0 in the ini: quiet from here on (the MCM toggle can change it later)
 	}
 
 	void MessageHandler(SKSE::MessagingInterface::Message* a_msg)
